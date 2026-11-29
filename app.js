@@ -15,6 +15,7 @@ const els = {
   intro: $("intro"),
   startCamera: $("start-camera"),
   startLabel: $("start-camera-label"),
+  startHint: $("start-camera-hint"),
   startDemo: $("start-demo"),
   loadStatus: $("load-status"),
   loadStatusText: $("load-status-text"),
@@ -302,10 +303,18 @@ function setStatus(text, kind = "") {
   els.loadStatus.classList.toggle("is-error", kind === "error");
 }
 
+const MODEL_LOAD_ERROR = "手势模型或识别脚本加载失败。请刷新页面重试，或改用「无摄像头漫游」。";
+
+function localAsset(relativePath) {
+  return new URL(relativePath, import.meta.url).href;
+}
+
 async function loadHandModel() {
   setStatus("正在准备手势识别…");
+  const modelAssetPath = localAsset("./hand_landmarker.task");
+  const wasmBase = localAsset("./vendor/mediapipe/wasm");
   const opts = (delegate) => ({
-    baseOptions: { modelAssetPath: "./hand_landmarker.task", delegate },
+    baseOptions: { modelAssetPath, delegate },
     numHands: 2,
     runningMode: "VIDEO",
     minHandDetectionConfidence: 0.55,
@@ -313,14 +322,14 @@ async function loadHandModel() {
     minTrackingConfidence: 0.5,
   });
   try {
-    // 本地 WASM 目录；自动探测 SIMD 支持并加载对应文件
-    const vision = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
+    // 本地 WASM 目录（相对 app.js，GitHub Pages 子路径 /christmas-tree/ 也能解析）
+    const vision = await FilesetResolver.forVisionTasks(wasmBase);
     try {
       handLandmarker = await HandLandmarker.createFromOptions(vision, opts("GPU"));
     } catch (e) {
       console.warn("GPU 推理不可用，回退 CPU", e);
       // GPU 失败后需要重新获取 wasm 文件集，否则 GPU 上下文可能已污染
-      const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
+      const visionCpu = await FilesetResolver.forVisionTasks(wasmBase);
       handLandmarker = await HandLandmarker.createFromOptions(visionCpu, opts("CPU"));
     }
     modelOk = true;
@@ -328,8 +337,7 @@ async function loadHandModel() {
   } catch (err) {
     console.error("手势模型加载失败", err);
     modelOk = false;
-    setStatus("手势模型加载失败 · 请刷新重试或使用漫游模式", "error");
-    showToast("手势模型加载失败，请刷新页面重试", 4500);
+    setStatus(MODEL_LOAD_ERROR, "error");
   } finally {
     modelResolve?.(modelOk);
   }
@@ -1127,7 +1135,60 @@ function dismissWelcome() {
 }
 if (els.welcomeClose) els.welcomeClose.addEventListener("click", dismissWelcome);
 
+const CAMERA_LABEL_IDLE = "开启摄像头";
+const CAMERA_LABEL_BUSY = "正在启动摄像头…";
+const CAMERA_HINT_IDLE = "用手势点亮这棵树";
+let cameraGeneration = 0;
+let cameraStarting = false;
+let experienceEntered = false;
+
+function setCameraBusy(busy) {
+  els.startCamera.classList.toggle("is-loading", busy);
+  els.startCamera.setAttribute("aria-busy", busy ? "true" : "false");
+  if (els.startLabel) els.startLabel.textContent = busy ? CAMERA_LABEL_BUSY : CAMERA_LABEL_IDLE;
+  if (els.startHint) els.startHint.textContent = busy ? "请稍候" : CAMERA_HINT_IDLE;
+}
+
+function stopStream() {
+  if (!stream) return;
+  stream.getTracks().forEach((track) => track.stop());
+  stream = null;
+  if (els.webcam) els.webcam.srcObject = null;
+}
+
+function failCamera(message) {
+  setCameraBusy(false);
+  setStatus(message, "error");
+  // 开场页上的状态行就在按钮下方；提示条只在进入场景后补一层，避免挡住开场说明。
+  const introOpen = els.intro && els.intro.style.display !== "none" && !els.intro.classList.contains("is-leaving");
+  if (!introOpen) showToast(message, 5600);
+}
+
+function cameraErrorMessage(error) {
+  const name = error && error.name;
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return "无法使用摄像头：权限被拒绝。请在浏览器地址栏允许摄像头，然后再次点击「开启摄像头」。也可以改用「无摄像头漫游」。";
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return "没有找到可用的摄像头。请连接摄像头后再试，或改用「无摄像头漫游」。";
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return "摄像头正被其他程序占用，暂时打不开。请关闭占用它的软件后重试。";
+  }
+  if (name === "SecurityError" || name === "NotSupportedError") {
+    return "当前页面无法打开摄像头。请用 http 或 https 访问本页，不要直接双击打开 html 文件。";
+  }
+  if (name === "OverconstrainedError") {
+    return "当前摄像头不支持所需的画面设置。请换一个摄像头或浏览器后再试。";
+  }
+  if (name === "AbortError") {
+    return "摄像头启动被中断，请再试一次。";
+  }
+  return "摄像头启动失败。请检查权限和设备后重试，或改用「无摄像头漫游」。";
+}
+
 function enterExperience(withCamera) {
+  experienceEntered = true;
   hideIntro();
   bootScene();
   loadLocalPhotos();          // 根目录图片自动上树（无需手动删默认图/上传）
@@ -1140,27 +1201,35 @@ function enterExperience(withCamera) {
 
 async function startCamera() {
   if (stream) { enterExperience(true); startLoop(); return; }
-
-  // 模型未就绪时先等待，而不是静默无响应
-  if (!handLandmarker) {
-    els.startLabel.textContent = "模型加载中…";
-    setStatus("手势模型加载中，请稍候…");
-    const ok = await modelReady;
-    if (!ok || !handLandmarker) {
-      els.startLabel.textContent = "开启摄像头";
-      showToast("手势模型加载失败，请刷新页面重试", 4500);
+  if (cameraStarting) return;
+  cameraStarting = true;
+  const gen = ++cameraGeneration;
+  const stale = () => gen !== cameraGeneration;
+  setCameraBusy(true);
+  setStatus("正在启动摄像头…");
+  try {
+    if (!handLandmarker) {
+      setStatus("正在加载手势模型，请稍候…");
+      const ok = await modelReady;
+      if (stale()) return;
+      if (!ok || !handLandmarker) {
+        failCamera(MODEL_LOAD_ERROR);
+        return;
+      }
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+      failCamera("当前页面无法打开摄像头。请用 http 或 https 访问本页，不要直接双击打开 html 文件。");
       return;
     }
-  }
-
-  els.startLabel.textContent = "正在开启…";
-  try {
+    setStatus(CAMERA_LABEL_BUSY);
     stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
       audio: false,
     });
+    if (stale()) { stopStream(); return; }
     els.webcam.srcObject = stream;
     await els.webcam.play();
+    if (stale()) { stopStream(); return; }
     els.overlay.width = els.webcam.videoWidth || 1280;
     els.overlay.height = els.webcam.videoHeight || 720;
     els.webcam.classList.add("is-playing");
@@ -1169,25 +1238,30 @@ async function startCamera() {
     startLoop();
     showToast("摄像头已开启 · 试试握拳与张开 ✦", 3600);
   } catch (e) {
+    if (stale()) return;
     console.error(e);
-    showToast("摄像头开启失败：" + (e.message || e.name), 4200);
+    stopStream();
+    failCamera(cameraErrorMessage(e));
+  } finally {
+    if (gen === cameraGeneration) cameraStarting = false;
   }
-  els.startLabel.textContent = "开启摄像头";
+}
+
+function startDemo() {
+  cameraGeneration += 1;
+  cameraStarting = false;
+  setCameraBusy(false);
+  if (experienceEntered) return;
+  enterExperience(false);
+  showToast("漫游模式 · 拖拽旋转，滚轮缩放，也可上传照片", 4200);
 }
 
 els.startCamera.addEventListener("click", startCamera);
-els.startDemo.addEventListener("click", () => {
-  enterExperience(false);
-  showToast("漫游模式 · 拖拽旋转，滚轮缩放，也可上传照片", 4200);
-});
+els.startDemo.addEventListener("click", startDemo);
 
 els.cameraToggle.addEventListener("click", () => {
-  if (stream) {
-    els.cameraPanel.classList.toggle("is-visible");
-  } else {
-    setStatus(handLandmarker ? "点击开启摄像头" : "手势模型加载中…", handLandmarker ? "ready" : "");
-    startCamera();
-  }
+  if (stream) els.cameraPanel.classList.toggle("is-visible");
+  else startCamera();
 });
 els.cameraClose.addEventListener("click", () => els.cameraPanel.classList.remove("is-visible"));
 
@@ -1271,5 +1345,9 @@ document.addEventListener("keydown", (e) => {
   else if (els.memoryPanel.classList.contains("is-open")) closeMemory();
   else if (learnConfig.previewMode) exitCinema();
 });
+
+if (window.__xmasBoot && typeof window.__xmasBoot.markReady === "function") {
+  window.__xmasBoot.markReady({ startCamera, startDemo });
+}
 
 console.log("✅ 全部交互已绑定");

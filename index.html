@@ -340,13 +340,13 @@
           <span class="btn__icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2.5" y="6.5" width="13" height="11" rx="2"/><path d="M15.5 10l6-3v10l-6-3z"/></svg>
           </span>
-          <span class="btn__copy"><b id="start-camera-label">开启摄像头</b><small>用手势点亮这棵树</small></span>
+          <span class="btn__copy"><b id="start-camera-label">开启摄像头</b><small id="start-camera-hint">用手势点亮这棵树</small></span>
           <span class="btn__arrow">→</span>
         </button>
         <button class="btn btn--ghost" id="start-demo">无摄像头漫游</button>
       </div>
 
-      <div class="load-status" id="load-status"><i></i><span id="load-status-text">正在准备手势识别…</span></div>
+      <div class="load-status" id="load-status" role="status" aria-live="polite"><i></i><span id="load-status-text">正在准备手势识别…</span></div>
 
       <ul class="intro__legend">
         <li><span class="legend-dot"></span>握拳 · 聚合成树</li>
@@ -372,6 +372,81 @@
 
 </main>
 
-<script type="module" src="./app.js"></script>
+<script>
+/* 在 app.js 模块执行完成前就能响应点击，避免「点了没反应」。 */
+(function () {
+  var booted = false;
+  var failedMsg = "";
+  var pending = null;
+  var SCRIPT_FAIL = "页面脚本加载失败，场景无法启动。请刷新页面重试。";
+  var DEMO_FAIL = "页面脚本没有加载成功，漫游模式也无法开始。请刷新页面重试。";
+
+  function statusEl() { return document.getElementById("load-status"); }
+  function setStatus(text, kind) {
+    var status = statusEl();
+    var label = document.getElementById("load-status-text");
+    if (!status || !label) return;
+    label.textContent = text;
+    status.classList.toggle("is-error", kind === "error");
+    status.classList.toggle("is-ready", kind === "ready");
+  }
+  function setCameraBusy(on) {
+    var btn = document.getElementById("start-camera");
+    var title = document.getElementById("start-camera-label");
+    var hint = document.getElementById("start-camera-hint");
+    if (!btn) return;
+    btn.classList.toggle("is-loading", on);
+    btn.setAttribute("aria-busy", on ? "true" : "false");
+    if (title) title.textContent = on ? "正在启动摄像头…" : "开启摄像头";
+    if (hint) hint.textContent = on ? "请稍候" : "用手势点亮这棵树";
+  }
+  function failBoot(msg) {
+    if (failedMsg) return;
+    failedMsg = msg;
+    pending = null;
+    setCameraBusy(false);
+    setStatus(msg, "error");
+  }
+  window.__xmasBoot = {
+    markReady: function (api) {
+      booted = true;
+      window.__xmasApp = api;
+      if (failedMsg) return;
+      var next = pending;
+      pending = null;
+      if (next === "camera" && api && api.startCamera) api.startCamera();
+      else if (next === "demo" && api && api.startDemo) api.startDemo();
+    }
+  };
+
+  var cam = document.getElementById("start-camera");
+  var demo = document.getElementById("start-demo");
+  document.addEventListener("error", function (e) {
+    var target = e.target;
+    if (target && target.id === "app-module") failBoot(SCRIPT_FAIL);
+  }, true);
+  if (cam) cam.addEventListener("click", function () {
+    if (booted) return;
+    if (failedMsg) { setStatus(failedMsg, "error"); return; }
+    pending = "camera";
+    setCameraBusy(true);
+    setStatus("正在启动摄像头…");
+  });
+  if (demo) demo.addEventListener("click", function () {
+    if (booted) return;
+    if (failedMsg) { setStatus(DEMO_FAIL, "error"); return; }
+    pending = "demo";
+    setCameraBusy(false);
+    setStatus("正在准备场景…");
+  });
+  window.addEventListener("error", function (e) {
+    if (booted || failedMsg) return;
+    var src = String((e && e.filename) || "");
+    if (!/app\.js|main\.js|store\.js|gesture-learn\.js|vendor\//.test(src)) return;
+    failBoot(SCRIPT_FAIL);
+  });
+})();
+</script>
+<script type="module" src="./app.js" id="app-module"></script>
 </body>
 </html>
